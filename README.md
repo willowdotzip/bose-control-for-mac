@@ -1,5 +1,7 @@
 # Bose Control for Mac
 
+Bose Control for Mac is an independent project. It is not affiliated with or endorsed by Bose or Apple.
+
 Control **Bose QuietComfort Ultra Earbuds** from the macOS menu bar. Switch noise cancellation modes, adjust Immersive Audio and EQ, and check the battery level of each earbud and the charging case.
 
 The app and its companion CLI, `bosectl`, talk directly to your paired earbuds over Bluetooth. No account, phone app or internet connection is required.
@@ -9,11 +11,9 @@ The app and its companion CLI, `bosectl`, talk directly to your paired earbuds o
   <img src="docs/dark.png" width="320" alt="Bose Control in dark mode with Immersion and Motion selected">
 </p>
 
-*The previews use sample data and the solid controls available on older versions of macOS. macOS 26 and later use native Liquid Glass.*
-
 ## Compatibility
 
-Tested with **QuietComfort Ultra Earbuds (2nd Gen)** on Apple silicon. Other Bose devices that use the same Bluetooth protocol may work, but support varies by model and firmware. The build targets macOS 13 or later.
+Tested with **QuietComfort Ultra Earbuds (2nd Gen)** on Apple silicon. Other Bose devices that use the same Bluetooth protocol may work, but support varies by model and firmware. The build targets macOS 13 or later. Direct support for Bose QC Ultra Headphones (Gen 1 and 2) is coming at a later date.
 
 ## Get started
 
@@ -65,4 +65,3 @@ The app stores the voice announcement preference locally. It has no analytics or
 
 See [Contributing](CONTRIBUTING.md) for build checks, hardware tests and performance measurements, or [Bluetooth protocol notes](docs/bluetooth.md) for implementation details.
 
-Bose Control for Mac is an independent project. It is not affiliated with or endorsed by Bose or Apple.
