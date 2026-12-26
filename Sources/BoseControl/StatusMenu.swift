@@ -22,6 +22,7 @@ final class StatusMenu: NSObject {
         button.target = self
         button.action = #selector(clicked)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.image = QCArtwork.pair
         button.imagePosition = .imageLeading
         button.font = .systemFont(ofSize: 12, weight: .medium)
         popover.animates = false
@@ -36,7 +37,6 @@ final class StatusMenu: NSObject {
             .sink { [weak item] label in
                 guard let item, let button = item.button else { return }
                 if item.length != label.width { item.length = label.width }
-                button.image = NSImage(systemSymbolName: label.symbol, accessibilityDescription: nil)
                 button.title = label.title.isEmpty ? "" : " " + label.title
                 button.setAccessibilityLabel(label.title.isEmpty ? "Bose Control" : "Bose Control, \(label.title)")
                 button.toolTip = "Bose Control · Right-click for quick actions"
@@ -45,20 +45,18 @@ final class StatusMenu: NSObject {
 
     struct LabelState: Equatable {
         let title: String
-        let symbol: String
         let width: CGFloat
 
         @MainActor
         init(connected: Bool, modes: [AudioModeSlot], slot: UInt8) {
             let current = connected ? modes.first { $0.slotId == slot } : nil
             title = current?.name ?? (connected && slot == 0xFF ? "Custom" : "")
-            symbol = current?.sfSymbol ?? "earbuds"
             // The status item anchors the popover. Size it for all modes, never just the current one.
             let font = NSFont.systemFont(ofSize: 12, weight: .medium)
             let widest = modes.filter { !$0.isEmptyCustomSlot }.map {
                 ($0.name as NSString).size(withAttributes: [.font: font]).width
             }.max() ?? 0
-            width = connected ? min(156, max(102, ceil(widest) + 40)) : 34
+            width = connected ? min(156, max(102, ceil(widest) + QCArtwork.pair.size.width + 20)) : 34
         }
     }
 

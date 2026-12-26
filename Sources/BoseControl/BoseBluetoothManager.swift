@@ -65,10 +65,6 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         modes.first(where: { $0.slotId == activeModeSlot })
     }
 
-    var menuBarSymbol: String {
-        connectionState.isConnected ? (activeMode?.sfSymbol ?? "earbuds") : "earbuds"
-    }
-
     // MARK: - Internal Bluetooth & Protocol State
     private var rfcommChannel: IOBluetoothRFCOMMChannel?
     private var currentBTDevice: IOBluetoothDevice?

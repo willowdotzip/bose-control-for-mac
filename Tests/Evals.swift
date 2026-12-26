@@ -18,6 +18,7 @@ struct Evals {
         _ = NSApplication.shared
         checkCLI()
         checkPolicy()
+        checkArtwork()
         checkMenu()
         checkAudioChanges()
         checkPopover()
@@ -71,6 +72,23 @@ struct Evals {
         check(policy.nextRetry() == nil, "No unlimited retry loop")
         policy.resetRetries()
         check(policy.nextRetry() == 2, "Recovery after new connection event")
+    }
+
+    static func checkArtwork() {
+        let icons = [QCArtwork.left, QCArtwork.right, QCArtwork.pair, QCArtwork.chargingCase]
+        for icon in icons {
+            check(icon.isTemplate, "Artwork follows system tint")
+            guard let data = icon.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data) else {
+                check(false, "Rasterise device artwork")
+                return
+            }
+            let alpha = (0..<bitmap.pixelsHigh).flatMap { y in
+                (0..<bitmap.pixelsWide).compactMap { x in bitmap.colorAt(x: x, y: y)?.alphaComponent }
+            }
+            check(alpha.contains { $0 > 0.9 } && alpha.contains { $0 < 0.1 }, "Visible glyph on a transparent background")
+        }
+        check(QCArtwork.left.tiffRepresentation != QCArtwork.right.tiffRepresentation, "Distinct earbud sides")
+        check(QCArtwork.pair.size.width <= 26 && QCArtwork.pair.size.height <= 18, "Pair fits the offline status item")
     }
 
     static func checkMenu() {

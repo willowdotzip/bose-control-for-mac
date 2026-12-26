@@ -51,8 +51,7 @@ struct ControlCenterView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "earbuds")
-                .font(.system(size: 21, weight: .medium))
+            Image(nsImage: QCArtwork.pair)
                 .foregroundStyle(manager.connectionState.isConnected ? Color.white : .secondary)
                 .frame(width: 38, height: 38)
                 .audioGlass(in: Circle(), tint: manager.connectionState.isConnected ? .blue : nil)
@@ -105,22 +104,25 @@ struct ControlCenterView: View {
         let levels = manager.battery
         return HStack(spacing: 12) {
             if levels.left == nil && levels.right == nil {
-                charge("Earbuds", icon: "battery.100percent", level: levels.combined)
+                charge("Earbuds", icon: QCArtwork.pair, level: levels.combined)
             } else {
-                charge("Left", icon: "earbud.left", level: levels.left)
-                charge("Right", icon: "earbud.right", level: levels.right)
+                charge("Left", icon: QCArtwork.left, level: levels.left)
+                charge("Right", icon: QCArtwork.right, level: levels.right)
             }
-            charge("Case", icon: "earbuds.case.fill", level: levels.caseLevel)
+            charge("Case", icon: QCArtwork.chargingCase, level: levels.caseLevel)
         }
         .font(.system(size: 11, weight: .medium))
         .monospacedDigit()
         .lineLimit(1)
     }
 
-    private func charge(_ label: String, icon: String, level: Int?) -> some View {
+    private func charge(_ label: String, icon: NSImage, level: Int?) -> some View {
         let value = level.map { "\($0)%" } ?? "–"
         return HStack(spacing: 3) {
-            Image(systemName: icon)
+            Image(nsImage: icon)
+                .resizable()
+                .scaledToFit()
+                .frame(height: 12)
             Text(value)
         }
         .foregroundStyle((level ?? 100) <= 15 ? Color.red : Color.secondary)
@@ -254,7 +256,8 @@ struct ControlCenterView: View {
                     Button {
                         manager.selectBluetoothDevice(device)
                     } label: {
-                        Label(device.name, systemImage: "earbuds").frame(maxWidth: .infinity, alignment: .leading)
+                        Label { Text(device.name) } icon: { Image(nsImage: QCArtwork.pair) }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.plain)
                 }

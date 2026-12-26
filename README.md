@@ -1,10 +1,16 @@
+<img src="Resources/AppIcon.png" width="96" align="right" alt="">
+
 # Bose Control for Mac
 
 Bose Control for Mac is an independent project. It is not affiliated with or endorsed by Bose or Apple.
 
-Control **Bose QuietComfort Ultra Earbuds** from the macOS menu bar. Switch noise cancellation modes, adjust Immersive Audio and EQ, and check the battery level of each earbud and the charging case.
+**Leave your phone in your pocket.** Switch your **Bose QuietComfort Ultra Earbuds** from Quiet to Aware, turn on Immersive Audio or fine-tune the EQ right from the macOS menu bar. See your current mode at a glance. Right-click to check the battery level of each earbud and the charging case.
 
-The app and its companion CLI, `bosectl`, talk directly to your paired earbuds over Bluetooth. No account, phone app or internet connection is required.
+The native Swift app and its companion CLI, `bosectl`, talk directly to your earbuds over Bluetooth. No account, phone app or internet connection required. [See how little CPU and power the app used in testing.](#cpu-and-battery-impact)
+
+<p align="center">
+  <img src="docs/menu-bar.png" width="520" alt="Menu bar preview with the QuietComfort earbuds icon and Aware mode selected">
+</p>
 
 <p align="center">
   <img src="docs/light.png" width="320" alt="Bose Control in light mode with Aware selected and Immersive Audio off">
@@ -26,7 +32,7 @@ cd bose-control-for-mac
 open build/BoseControl.app
 ```
 
-Allow Bluetooth access when prompted. Look for the earbuds or listening mode icon in the menu bar. To keep the app, drag `BoseControl.app` from the `build` folder into Applications. The build script signs the app locally for your Mac.
+Allow Bluetooth access when prompted. Look for the pair of earbuds in the menu bar. The current listening mode appears beside it once connected. To keep the app, drag `BoseControl.app` from the `build` folder into Applications. The build script signs the app locally for your Mac.
 
 ## Using the app
 
@@ -38,7 +44,18 @@ Allow Bluetooth access when prompted. Look for the earbuds or listening mode ico
 | Open **More Settings** | Adjust bass, mid and treble, switch multipoint connections or view device information. |
 | Open the **•••** menu | Toggle voice announcements, refresh, open a separate window or quit. |
 
-When the controls are closed, the app listens for changes from the earbuds. It stops scheduled status checks until a panel is visible again. Low Power Mode reduces the refresh frequency while the controls are open.
+## CPU and battery impact
+
+**Close the controls and scheduled status checks stop.** Bose Control keeps listening for changes from the earbuds, so the menu bar can stay up to date. With the controls open, Low Power Mode stretches the refresh interval from 45 seconds to 2 minutes.
+
+In a 60-second sample on Apple silicon running macOS 27.2.1, the menu bar app averaged **0.021% of one CPU core**. The macOS process energy counter reported **0.045 mW** on average. This is a snapshot of the app's activity. It doesn't measure total Mac or earbud battery life.
+
+Two automated checks guard against unnecessary work in the background.
+
+- **No background polling.** With the controls closed for 60 seconds, a simulated connection recorded zero scheduled Bluetooth writes.
+- **No redundant UI updates.** Replaying 50,000 unchanged Bluetooth messages took 41.8 ms and triggered zero UI updates.
+
+Run `./test.sh --idle` to repeat the simulated checks or [measure the running app on your Mac](CONTRIBUTING.md#measuring-idle-work).
 
 ## Command line
 
@@ -65,3 +82,6 @@ The app stores the voice announcement preference locally. It has no analytics or
 
 See [Contributing](CONTRIBUTING.md) for build checks, hardware tests and performance measurements, or [Bluetooth protocol notes](docs/bluetooth.md) for implementation details.
 
+## License
+
+[MIT](LICENSE) © 2026 willowdotzip.
