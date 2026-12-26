@@ -56,7 +56,9 @@ final class StatusMenu: NSObject {
             let widest = modes.filter { !$0.isEmptyCustomSlot }.map {
                 ($0.name as NSString).size(withAttributes: [.font: font]).width
             }.max() ?? 0
-            width = connected ? min(156, max(102, ceil(widest) + QCArtwork.pair.size.width + 20)) : 34
+            width = (connected && (widest > 0 || !title.isEmpty))
+                ? min(156, max(102, ceil(widest) + QCArtwork.pair.size.width + 20))
+                : 34
         }
     }
 
@@ -79,7 +81,10 @@ final class StatusMenu: NSObject {
     func showPopover() {
         guard let button = statusItem?.button, !popover.isShown else { return }
         let view = ControlCenterView(manager: manager) { [weak self] in self?.showWindow() }
-        popover.contentViewController = NSHostingController(rootView: view)
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+        popover.contentViewController = controller
+        NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
@@ -98,8 +103,14 @@ final class StatusMenu: NSObject {
         if manager.connectionState.isConnected {
             add(manager.deviceInfo.productName)
             let levels = manager.battery
-            let parts = [("L", levels.left), ("R", levels.right), ("Case", levels.caseLevel)]
-                .compactMap { label, level in level.map { "\(label) \($0)%" } }
+            var parts: [String] = []
+            if levels.left == nil && levels.right == nil {
+                if let combined = levels.combined { parts.append("Battery \(combined)%") }
+            } else {
+                if let left = levels.left { parts.append("L \(left)%") }
+                if let right = levels.right { parts.append("R \(right)%") }
+            }
+            if let caseLevel = levels.caseLevel { parts.append("Case \(caseLevel)%") }
             if !parts.isEmpty { add(parts.joined(separator: "   ")) }
             menu.addItem(.separator())
             for mode in manager.visibleModes {

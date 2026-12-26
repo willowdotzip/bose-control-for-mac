@@ -1,5 +1,5 @@
 import AppKit
-import IOBluetooth
+@preconcurrency import IOBluetooth
 import Combine
 
 struct DiscoveredBoseDevice: Identifiable, Equatable {
@@ -39,9 +39,14 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
 
     @Published var deviceInfo = BoseDeviceInfo()
     @Published var battery = BatteryInfo()
-    @Published var modes: [AudioModeSlot] = []
+    @Published var modes: [AudioModeSlot] = [] {
+        didSet {
+            cachedVisibleModes = modes
+                .filter { !$0.isEmptyCustomSlot }
+                .sorted { $0.slotId < $1.slotId }
+        }
+    }
     @Published var activeModeSlot: UInt8 = 0
-    @Published var currentTransparencyLevel: UInt8 = 0 // 0 = Full ANC, 10 = Full Aware
     @Published var immersiveAudio: ImmersiveAudioMode = .off
     @Published var equalizer = EqualizerState()
     @Published var volume: Int = 15
@@ -55,10 +60,10 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     }
 
     // MARK: - Computed Helpers
+    private var cachedVisibleModes: [AudioModeSlot] = []
+
     var visibleModes: [AudioModeSlot] {
-        modes
-            .filter { !$0.isEmptyCustomSlot }
-            .sorted { $0.slotId < $1.slotId }
+        cachedVisibleModes
     }
 
     var activeMode: AudioModeSlot? {
@@ -79,9 +84,14 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     private var connectedSince: TimeInterval?
     private var needsDetails = true
     private var btConnectNotification: IOBluetoothUserNotification?
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var defaultObservers: [NSObjectProtocol] = []
     private var eqDebounceWorkItems: [UInt8: DispatchWorkItem] = [:]
     private var volumeDebounceWorkItem: DispatchWorkItem?
     private var hostRefreshWorkItem: DispatchWorkItem?
+    private var errorDismissWorkItem: DispatchWorkItem?
+    private var suppressVolumeEchoUntil: TimeInterval = 0
+    private var suppressEQEchoUntil: TimeInterval = 0
     private var confirmedSlot: UInt8 = 0
     private var confirmedImmersive: ImmersiveAudioMode = .off
     private var awaitingSlot: UInt8?
@@ -106,6 +116,13 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         reconnectTimer?.invalidate()
         connectionTimeout?.invalidate()
         btConnectNotification?.unregister()
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        for observer in defaultObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        rfcommChannel?.setDelegate(nil)
         rfcommChannel?.close()
     }
 
@@ -119,21 +136,32 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
                      NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
-            center.addObserver(self, selector: #selector(powerChanged(_:)), name: name, object: nil)
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                let noteName = note.name
+                Task { @MainActor [weak self] in self?.handlePowerChange(noteName) }
+            }
+            workspaceObservers.append(token)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(powerChanged(_:)),
-                                               name: .NSProcessInfoPowerStateDidChange, object: nil)
+        let powerToken = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            let noteName = note.name
+            Task { @MainActor [weak self] in self?.handlePowerChange(noteName) }
+        }
+        defaultObservers.append(powerToken)
     }
 
-    @objc private func powerChanged(_ note: Notification) {
-        switch note.name {
+    func handlePowerChange(_ name: Notification.Name) {
+        switch name {
         case NSWorkspace.willSleepNotification:
             policy.sleeping = true
             disconnect()
         case NSWorkspace.didWakeNotification:
             policy.sleeping = false
             policy.resetRetries()
-            scheduleReconnect(after: 1)
+            scheduleReconnect(after: 1.5)
         case NSWorkspace.screensDidSleepNotification:
             policy.displayAsleep = true
         case NSWorkspace.screensDidWakeNotification:
@@ -145,7 +173,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     }
 
     @objc private func handleBluetoothDeviceConnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        guard Self.looksLikeBoseDevice(device), let address = device.addressString else { return }
+        guard BoseDeviceDiscovery.looksLikeBoseDevice(device), let address = device.addressString else { return }
         Task { @MainActor in
             if case .disconnected = self.connectionState {
                 self.policy.resetRetries()
@@ -217,49 +245,6 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         enqueue(BMAPCommands.getAudioSource)
     }
 
-    nonisolated private static func looksLikeBoseDevice(_ device: IOBluetoothDevice) -> Bool {
-        let name = device.name ?? ""
-        if name.localizedCaseInsensitiveContains("LE-") {
-            return false // Classic RFCOMM device, not BLE-only alias
-        }
-        if name.localizedCaseInsensitiveContains("Bose") || name.localizedCaseInsensitiveContains("QC Ultra") || name.localizedCaseInsensitiveContains("QuietComfort") {
-            return true
-        }
-        if let services = device.services as? [IOBluetoothSDPServiceRecord] {
-            for svc in services {
-                if svc.getServiceName() == "SPPS De" {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    nonisolated private static func findBMAPChannelID(for device: IOBluetoothDevice) -> BluetoothRFCOMMChannelID {
-        if let services = device.services as? [IOBluetoothSDPServiceRecord] {
-            // Prefer exact Bose SPPS De service
-            for svc in services {
-                if svc.getServiceName() == "SPPS De" {
-                    var ch: BluetoothRFCOMMChannelID = 0
-                    if svc.getRFCOMMChannelID(&ch) == kIOReturnSuccess {
-                        return ch
-                    }
-                }
-            }
-            // Fallback to standard SPP UUID 0x1101
-            let sppUUID = IOBluetoothSDPUUID(uuid16: 0x1101)
-            for svc in services {
-                if svc.hasService(from: [sppUUID as Any]) {
-                    var ch: BluetoothRFCOMMChannelID = 0
-                    if svc.getRFCOMMChannelID(&ch) == kIOReturnSuccess {
-                        return ch
-                    }
-                }
-            }
-        }
-        return 2
-    }
-
     func refreshDiscoveredDevices() {
         guard let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else {
             availableDevices = []
@@ -270,24 +255,25 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         var found: [DiscoveredBoseDevice] = []
 
         for dev in paired {
-            guard Self.looksLikeBoseDevice(dev), let rawAddr = dev.addressString else { continue }
+            guard BoseDeviceDiscovery.looksLikeBoseDevice(dev), let rawAddr = dev.addressString else { continue }
             let normalized = rawAddr.lowercased()
             guard !seen.contains(normalized) else { continue }
             seen.insert(normalized)
 
-            let ch = Self.findBMAPChannelID(for: dev)
+            let ch = BoseDeviceDiscovery.findBMAPChannelID(for: dev)
             found.append(DiscoveredBoseDevice(
                 address: rawAddr,
-                name: dev.name ?? "Bose Device",
+                name: BMAPDecoder.sanitize(dev.name ?? "Bose Device"),
                 isConnected: dev.isConnected(),
                 rfcommChannelID: ch
             ))
         }
 
-        // Connected devices first
+        // Connected devices first, with deterministic address tie-breaker
         found.sort { lhs, rhs in
             if lhs.isConnected != rhs.isConnected { return lhs.isConnected }
-            return lhs.name < rhs.name
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.address < rhs.address
         }
         if availableDevices != found { availableDevices = found }
     }
@@ -323,17 +309,22 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         disconnect(silent: true)
         selectedDeviceAddress = address
         let label = displayName ?? address
+        resetSessionState(address: address, displayName: displayName)
         connectionState = .connecting("Connecting to \(label)…")
-        lastError = nil
+        clearError()
 
         guard let btDevice = IOBluetoothDevice(addressString: address) else {
             connectionState = .disconnected("Device not found")
             return
         }
 
+        if let name = btDevice.name, !name.isEmpty {
+            let clean = BMAPDecoder.sanitize(name)
+            if !clean.isEmpty { self.deviceInfo.productName = clean }
+        }
         currentBTDevice = btDevice
         let channelID = availableDevices.first { $0.address == address }?.rfcommChannelID
-            ?? Self.findBMAPChannelID(for: btDevice)
+            ?? BoseDeviceDiscovery.findBMAPChannelID(for: btDevice)
 
         // Open RFCOMM asynchronously so UI remains completely responsive
         var channel: IOBluetoothRFCOMMChannel?
@@ -346,38 +337,50 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
                     self.connectionLost("Connection timed out")
                 }
             }
-            self.deviceInfo = BoseDeviceInfo()
-            battery = BatteryInfo()
-            modes = []
-            activeModeSlot = 0
-            immersiveAudio = .off
-            currentTransparencyLevel = 0
-            pairedHosts = []
-            activeAudioSourceMAC = nil
-            equalizer = EqualizerState()
-            volume = 15
-            maxVolume = 31
-            self.deviceInfo.address = address.replacingOccurrences(of: "-", with: ":").uppercased()
-            if let name = btDevice.name, !name.isEmpty {
-                self.deviceInfo.productName = name
-            }
         } else {
             connectionLost("Not connected (ensure earbuds are awake)")
         }
+    }
+
+    private func resetSessionState(address: String, displayName: String?) {
+        var info = BoseDeviceInfo()
+        info.address = address.replacingOccurrences(of: "-", with: ":").uppercased()
+        if let displayName, !displayName.isEmpty {
+            info.productName = displayName
+        }
+        deviceInfo = info
+        battery = BatteryInfo()
+        modes = []
+        activeModeSlot = 0
+        immersiveAudio = .off
+        pairedHosts = []
+        activeAudioSourceMAC = nil
+        equalizer = EqualizerState()
+        volume = 15
+        maxVolume = 31
     }
 
     func disconnect(silent: Bool = false) {
         refreshTimer?.invalidate()
         refreshTimer = nil
         reconnectTimer?.invalidate()
+        reconnectTimer = nil
         connectionTimeout?.invalidate()
+        connectionTimeout = nil
         hostRefreshWorkItem?.cancel()
+        hostRefreshWorkItem = nil
         audioTimeout?.cancel()
+        audioTimeout = nil
+        errorDismissWorkItem?.cancel()
+        errorDismissWorkItem = nil
         awaitingSlot = nil
         spatialRequest = nil
         confirmedSlot = 0
         confirmedImmersive = .off
+        suppressVolumeEchoUntil = 0
+        suppressEQEchoUntil = 0
         volumeDebounceWorkItem?.cancel()
+        volumeDebounceWorkItem = nil
         eqDebounceWorkItems.values.forEach { $0.cancel() }
         eqDebounceWorkItems.removeAll()
         commands.reset()
@@ -397,6 +400,23 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         }
     }
 
+    private func setTransientError(_ message: String) {
+        lastError = message
+        errorDismissWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.lastError = nil
+            self?.errorDismissWorkItem = nil
+        }
+        errorDismissWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: item)
+    }
+
+    private func clearError() {
+        errorDismissWorkItem?.cancel()
+        errorDismissWorkItem = nil
+        if lastError != nil { lastError = nil }
+    }
+
     // MARK: - User Actions
 
     func refreshAll() {
@@ -408,7 +428,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         if let lastFullRefresh, now - lastFullRefresh < 1 { return }
         lastFullRefresh = now
-        if lastError != nil { lastError = nil }
+        clearError()
         requestMenuState()
         requestDetails()
     }
@@ -432,7 +452,6 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         enqueue(BMAPCommands.getFirmware)
         enqueue(BMAPCommands.getSerialNumber)
         enqueue(BMAPCommands.getBMAPVersion)
-        enqueue(BMAPCommands.getCNC)
         enqueue(BMAPCommands.getEqualizer)
         enqueue(BMAPCommands.getVolume)
         enqueue(BMAPCommands.getPairedDevices)
@@ -441,7 +460,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
 
     func selectMode(_ slotId: UInt8) {
         guard connectionState.isConnected, activeModeSlot != slotId else { return }
-        lastError = nil
+        clearError()
         spatialRequest = nil
         awaitingSlot = slotId
         activeModeSlot = slotId
@@ -453,7 +472,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
 
     func setImmersiveAudio(_ mode: ImmersiveAudioMode) {
         guard connectionState.isConnected, immersiveAudio != mode else { return }
-        lastError = nil
+        clearError()
         immersiveAudio = mode
         // A preset changes all five bytes. Wait for it before reading the settings to edit.
         spatialRequest = .reading
@@ -473,11 +492,12 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     private func audioRequestFailed(_ reason: String) {
         guard awaitingSlot != nil || spatialRequest != nil else { return }
         audioTimeout?.cancel()
+        audioTimeout = nil
         awaitingSlot = nil
         spatialRequest = nil
         activeModeSlot = confirmedSlot
         immersiveAudio = confirmedImmersive
-        lastError = reason
+        setTransientError(reason)
         enqueue(BMAPCommands.getActiveAudioMode)
         enqueue(BMAPCommands.getLiveAudioSettings)
     }
@@ -493,7 +513,6 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         if requested && spatialRequest == nil { audioTimeout?.cancel() }
         if requested || (changed && spatialRequest == nil) {
             enqueue(BMAPCommands.getLiveAudioSettings)
-            if !needsDetails { enqueue(BMAPCommands.getCNC) }
         }
     }
 
@@ -526,41 +545,56 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         default: return
         }
         guard updated != equalizer else { return }
+        clearError()
         equalizer = updated
         guard connectionState.isConnected else { return }
 
+        suppressEQEchoUntil = ProcessInfo.processInfo.systemUptime + 0.35
         eqDebounceWorkItems[band]?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.enqueue(BMAPCommands.setEqualizerBand(band: band, value: clamped))
+            guard let self else { return }
+            self.eqDebounceWorkItems.removeValue(forKey: band)
+            self.suppressEQEchoUntil = ProcessInfo.processInfo.systemUptime + 0.25
+            self.enqueue(BMAPCommands.setEqualizerBand(band: band, value: clamped))
         }
         eqDebounceWorkItems[band] = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
     }
 
     func applyEQPreset(_ preset: EqualizerState.Preset) {
+        let bass = max(equalizer.minGain, min(equalizer.maxGain, preset.bass))
+        let mid = max(equalizer.minGain, min(equalizer.maxGain, preset.mid))
+        let treble = max(equalizer.minGain, min(equalizer.maxGain, preset.treble))
         var updated = equalizer
-        updated.bass = preset.bass
-        updated.mid = preset.mid
-        updated.treble = preset.treble
+        updated.bass = bass
+        updated.mid = mid
+        updated.treble = treble
         guard updated != equalizer else { return }
+        clearError()
         equalizer = updated
         guard connectionState.isConnected else { return }
         eqDebounceWorkItems.values.forEach { $0.cancel() }
         eqDebounceWorkItems.removeAll()
-        enqueue(BMAPCommands.setEqualizerBand(band: 0, value: preset.bass))
-        enqueue(BMAPCommands.setEqualizerBand(band: 1, value: preset.mid))
-        enqueue(BMAPCommands.setEqualizerBand(band: 2, value: preset.treble))
+        suppressEQEchoUntil = ProcessInfo.processInfo.systemUptime + 0.35
+        enqueue(BMAPCommands.setEqualizerBand(band: 0, value: bass))
+        enqueue(BMAPCommands.setEqualizerBand(band: 1, value: mid))
+        enqueue(BMAPCommands.setEqualizerBand(band: 2, value: treble))
     }
 
     func setVolume(_ level: Int) {
         let clamped = max(0, min(maxVolume, level))
         guard volume != clamped else { return }
+        clearError()
         volume = clamped
         guard connectionState.isConnected else { return }
 
+        suppressVolumeEchoUntil = ProcessInfo.processInfo.systemUptime + 0.35
         volumeDebounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.enqueue(BMAPCommands.setVolume(UInt8(clamped)))
+            guard let self else { return }
+            self.volumeDebounceWorkItem = nil
+            self.suppressVolumeEchoUntil = ProcessInfo.processInfo.systemUptime + 0.25
+            self.enqueue(BMAPCommands.setVolume(UInt8(clamped)))
         }
         volumeDebounceWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
@@ -602,7 +636,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
             ch.writeAsync(buffer.baseAddress, length: UInt16(buffer.count), refcon: nil)
         }
         if status != kIOReturnSuccess {
-            lastError = "Bluetooth write failed (code \(status))"
+            setTransientError("Bluetooth write failed (code \(status))")
         }
     }
 
@@ -611,7 +645,8 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     private static func hostOrder(_ lhs: PairedHostDevice, _ rhs: PairedHostDevice) -> Bool {
         if lhs.isActiveAudioSource != rhs.isActiveAudioSource { return lhs.isActiveAudioSource }
         if lhs.isConnected != rhs.isConnected { return lhs.isConnected }
-        return lhs.name < rhs.name
+        if lhs.name != rhs.name { return lhs.name < rhs.name }
+        return lhs.macString < rhs.macString
     }
 
     func handleFrame(_ frame: BMAPFrame) {
@@ -625,38 +660,34 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         switch (frame.block, frame.function) {
         // 0x00 ProductInfo
         case (0x00, 0x01):
-            if let s = String(data: frame.payload, encoding: .utf8), s != deviceInfo.bmapVersion {
+            if let s = BMAPDecoder.decodeString(frame.payload), s != deviceInfo.bmapVersion {
                 deviceInfo.bmapVersion = s
             }
         case (0x00, 0x03):
             if frame.payload.count >= 2 {
-                let bytes = [UInt8](frame.payload)
-                let id = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+                let base = frame.payload.startIndex
+                let id = (UInt16(frame.payload[base]) << 8) | UInt16(frame.payload[base + 1])
                 if id != deviceInfo.productID { deviceInfo.productID = id }
             }
         case (0x00, 0x05):
-            if let s = String(data: frame.payload, encoding: .utf8), s != deviceInfo.firmwareVersion {
+            if let s = BMAPDecoder.decodeString(frame.payload), s != deviceInfo.firmwareVersion {
                 deviceInfo.firmwareVersion = s
             }
         case (0x00, 0x07):
-            if let s = String(data: frame.payload, encoding: .utf8), s != deviceInfo.serialNumber {
+            if let s = BMAPDecoder.decodeString(frame.payload), s != deviceInfo.serialNumber {
                 deviceInfo.serialNumber = s
             }
 
         // 0x01 Settings
         case (0x01, 0x02):
             if frame.payload.count > 1 {
-                let nameData = frame.payload.dropFirst()
-                if let name = String(data: nameData, encoding: .utf8), !name.isEmpty, name != deviceInfo.productName {
+                let nameData = Data(frame.payload.dropFirst())
+                if let name = BMAPDecoder.decodeString(nameData), !name.isEmpty, name != deviceInfo.productName {
                     deviceInfo.productName = name
                 }
             }
-        case (0x01, 0x05):
-            if frame.payload.count >= 2 {
-                let bytes = [UInt8](frame.payload)
-                if bytes[1] != currentTransparencyLevel { currentTransparencyLevel = bytes[1] }
-            }
         case (0x01, 0x07):
+            guard eqDebounceWorkItems.isEmpty, ProcessInfo.processInfo.systemUptime >= suppressEQEchoUntil else { return }
             if let eq = BMAPDecoder.parseEqualizer(frame.payload), eq != equalizer {
                 equalizer = eq
             }
@@ -701,11 +732,15 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
             }
         case (0x05, 0x05):
             if frame.payload.count >= 2 {
-                let bytes = [UInt8](frame.payload)
-                let limit = max(1, Int(bytes[0]))
-                let level = min(limit, Int(bytes[1]))
+                let base = frame.payload.startIndex
+                let limit = max(1, Int(frame.payload[base]))
+                let level = min(limit, Int(frame.payload[base + 1]))
                 if maxVolume != limit { maxVolume = limit }
-                if volume != level { volume = level }
+                if volumeDebounceWorkItem == nil,
+                   ProcessInfo.processInfo.systemUptime >= suppressVolumeEchoUntil,
+                   volume != level {
+                    volume = level
+                }
             }
 
         // 0x1F AudioModes
@@ -736,13 +771,16 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
 
 extension BoseBluetoothManager: IOBluetoothRFCOMMChannelDelegate {
     nonisolated func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        guard let rfcommChannel else { return }
+        let channelID = ObjectIdentifier(rfcommChannel)
         Task { @MainActor in
-            guard rfcommChannel === self.rfcommChannel else { return }
+            guard self.rfcommChannel.map(ObjectIdentifier.init) == channelID else { return }
             if error == kIOReturnSuccess {
                 self.connectedSince = ProcessInfo.processInfo.systemUptime
                 self.connectionTimeout?.invalidate()
+                self.connectionTimeout = nil
                 self.connectionState = .connected
-                self.lastError = nil
+                self.clearError()
                 self.parser.reset()
                 self.requestMenuState()
                 self.updateRefreshTimer()
@@ -753,24 +791,29 @@ extension BoseBluetoothManager: IOBluetoothRFCOMMChannelDelegate {
     }
 
     nonisolated func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+        guard let rfcommChannel else { return }
+        let channelID = ObjectIdentifier(rfcommChannel)
         Task { @MainActor in
-            guard rfcommChannel === self.rfcommChannel else { return }
+            guard self.rfcommChannel.map(ObjectIdentifier.init) == channelID else { return }
             self.connectionLost("Earbuds disconnected")
         }
     }
 
     nonisolated func rfcommChannelWriteComplete(_ channel: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status: IOReturn) {
-        guard status != kIOReturnSuccess else { return }
+        guard status != kIOReturnSuccess, let channel else { return }
+        let channelID = ObjectIdentifier(channel)
         Task { @MainActor in
-            guard channel === self.rfcommChannel else { return }
-            self.lastError = "Bluetooth write failed (code \(status))"
+            guard self.rfcommChannel.map(ObjectIdentifier.init) == channelID else { return }
+            self.setTransientError("Bluetooth write failed (code \(status))")
         }
     }
 
     nonisolated func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
+        guard let rfcommChannel, let dataPointer, dataLength > 0 else { return }
+        let channelID = ObjectIdentifier(rfcommChannel)
         let data = Data(bytes: dataPointer, count: dataLength)
         Task { @MainActor in
-            guard rfcommChannel === self.rfcommChannel else { return }
+            guard self.rfcommChannel.map(ObjectIdentifier.init) == channelID else { return }
             let frames = self.parser.append(data)
             for frame in frames {
                 self.handleFrame(frame)

@@ -33,6 +33,7 @@ struct DevicesView: View {
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(host.isActiveAudioSource ? Color.blue : .secondary)
                             }
+                            .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(host.name)
@@ -42,6 +43,7 @@ struct DevicesView: View {
                                     Circle()
                                         .fill(host.isConnected ? Color.green : Color.secondary.opacity(0.4))
                                         .frame(width: 6, height: 6)
+                                        .accessibilityHidden(true)
                                     Text(statusSubtitle(for: host))
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)

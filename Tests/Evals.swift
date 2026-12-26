@@ -17,6 +17,7 @@ struct Evals {
     static func main() {
         _ = NSApplication.shared
         checkCLI()
+        checkProtocol()
         checkPolicy()
         checkArtwork()
         checkMenu()
@@ -25,6 +26,7 @@ struct Evals {
         checkQueue()
         checkTelemetry()
         checkSession()
+        checkHostsAndPower()
         if CommandLine.arguments.contains("--idle") { checkIdle() }
         if CommandLine.arguments.contains("--live") { checkLiveDevice() }
         print("PASS: \(checks) checks")
@@ -48,6 +50,36 @@ struct Evals {
                                    name: "Example", awareFlag: 0, transparencyLevel: 1,
                                    windBlock: false, immersionMode: .off)
         check(standard.modeName(custom) == "Custom" && detailed.modeName(custom) == custom.name, "Custom mode privacy")
+    }
+
+    static func checkProtocol() {
+        // Oversized payload must truncate consistently with the 1-byte wire length header.
+        let huge = BMAPFrame(block: 0x01, function: 0x02, op: .status, payload: Data(repeating: 0x41, count: 300))
+        let encoded = huge.encode()
+        check(encoded.count == 4 + 255 && encoded[3] == 255, "Encode caps payload at 255 bytes without trailing frame leak")
+        let reparsed = BMAPFrameParser().append(encoded)
+        check(reparsed.count == 1 && reparsed[0].payload.count == 255, "Capped frame roundtrips cleanly")
+
+        // Sanitize NUL-terminated, ANSI CSI/OSC escape sequences and bidi override strings.
+        let dirty = Data("\u{1B}[31mBose\u{1B}[0m \u{1B}]52;c;evil\u{07}Ultra\u{202E}2\u{00}TRAILING".utf8)
+        check(BMAPDecoder.decodeString(dirty) == "Bose Ultra2", "Strip ANSI/OSC escapes, bidi overrides and trailing NUL")
+        let normal = Data("Café Earbuds 🎧".utf8)
+        check(BMAPDecoder.decodeString(normal) == "Café Earbuds 🎧", "Preserve valid UTF-8 text")
+
+        // Reject malformed EQ frames that would crash SwiftUI Slider ranges.
+        let zeroedEQ = Data(repeating: 0, count: 12)
+        check(BMAPDecoder.parseEqualizer(zeroedEQ) == nil, "Reject zeroed EQ range (min == max)")
+        let invertedEQ = Data([10, UInt8(bitPattern: -10), 0, 0, 10, UInt8(bitPattern: -10), 0, 1, 10, UInt8(bitPattern: -10), 0, 2])
+        check(BMAPDecoder.parseEqualizer(invertedEQ) == nil, "Reject inverted EQ range (min > max)")
+        let clampedEQ = Data([UInt8(bitPattern: -6), 6, 40, 0, UInt8(bitPattern: -6), 6, UInt8(bitPattern: -40), 1, UInt8(bitPattern: -6), 6, 2, 2])
+        let parsedEQ = BMAPDecoder.parseEqualizer(clampedEQ)
+        check(parsedEQ == EqualizerState(bass: 6, mid: -6, treble: 2, minGain: -6, maxGain: 6), "Clamp EQ gains to reported bounds")
+
+        // Valid SF Symbols for all immersive modes on current OS.
+        for mode in ImmersiveAudioMode.allCases {
+            check(NSImage(systemSymbolName: mode.icon, accessibilityDescription: nil) != nil,
+                  "Valid SF Symbol for immersive mode \(mode.label)")
+        }
     }
 
     static func checkPolicy() {
@@ -105,6 +137,10 @@ struct Evals {
         manager.connectionState = .connecting("Connecting")
         check(status.makeMenu().item(withTitle: "Reconnect") == nil, "No overlapping reconnect")
         manager.connectionState = .connected
+        check(StatusMenu.LabelState(connected: true, modes: [], slot: 0).width == 34,
+              "Connected item stays compact before modes load")
+        manager.battery = BatteryInfo(combined: 82)
+        check(status.makeMenu().item(withTitle: "Battery 82%") != nil, "Combined-only battery appears in right-click menu")
         manager.battery = BatteryInfo(left: 33, right: 77)
         for (id, name) in [(5, "Custom"), (2, "None"), (0, "Quiet")] {
             var bytes = [UInt8](repeating: 0, count: 46)
@@ -300,8 +336,62 @@ struct Evals {
         check(writes.isEmpty, "Reopening fresh controls sends no traffic")
         for _ in 0..<100 { manager.refreshAll() }
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2))
-        check(writes.count == 22 && writes.first == BMAPCommands.subscribeNotifications,
+        check(writes.count == 21 && writes.first == BMAPCommands.subscribeNotifications,
               "100 refresh clicks produce one complete refresh")
+        manager.disconnect()
+    }
+
+    static func checkHostsAndPower() {
+        var writes: [BMAPFrame] = []
+        let manager = BoseBluetoothManager(automaticallyConnect: false) { writes.append($0) }
+        manager.connectionState = .connected
+
+        // Paired hosts: active audio source first, then connected, then name + MAC tie-breaker.
+        let macA: [UInt8] = [0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x02]
+        let macB: [UInt8] = [0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x01]
+        let macLocal: [UInt8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        func hostFrame(_ mac: [UInt8], status: UInt8, name: String) -> BMAPFrame {
+            BMAPFrame(block: .deviceManagement, function: 5, op: .status,
+                      payload: mac + [status, 0, 0] + Array(name.utf8) + [0])
+        }
+        manager.handleFrame(hostFrame(macA, status: 0, name: "Phone"))
+        manager.handleFrame(hostFrame(macB, status: 0, name: "Phone"))
+        manager.handleFrame(hostFrame(macLocal, status: 3, name: "Mac"))
+        check(manager.pairedHosts.map(\.macBytes) == [macLocal, macB, macA],
+              "Deterministic host sorting with MAC tie-breaker")
+        manager.handleFrame(BMAPFrame(block: .audioManagement, function: 1, op: .status, payload: [0, 0, 0] + macA))
+        check(manager.pairedHosts.first?.macBytes == macA && manager.pairedHosts.first?.isActiveAudioSource == true,
+              "Active audio source promoted to top")
+
+        // Guard against disconnecting this Mac.
+        writes.removeAll()
+        if let local = manager.pairedHosts.first(where: \.isThisMac) {
+            manager.disconnectPairedHost(local)
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        check(writes.isEmpty, "Refuse to disconnect local Mac host")
+
+        // Suppress stale volume echo while slider drag is debouncing.
+        manager.setVolume(20)
+        manager.handleFrame(BMAPFrame(block: .audioManagement, function: 5, op: .status, payload: [31, 10]))
+        check(manager.volume == 20, "Ignore stale volume echo mid-drag")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+        manager.handleFrame(BMAPFrame(block: .audioManagement, function: 5, op: .status, payload: [31, 10]))
+        check(manager.volume == 10, "Accept external volume change after suppression window")
+
+        // Background power-state notification must not deadlock or race when pumping MainRunLoop.
+        var posted = false
+        DispatchQueue.global(qos: .utility).async {
+            NotificationCenter.default.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
+            DispatchQueue.main.async { posted = true }
+        }
+        let deadline = Date(timeIntervalSinceNow: 2)
+        while !posted && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        check(posted, "Background power-state notification delivered cleanly")
+        manager.handlePowerChange(NSWorkspace.willSleepNotification)
+        check(!manager.connectionState.isConnected, "Sleep disconnects cleanly")
         manager.disconnect()
     }
 

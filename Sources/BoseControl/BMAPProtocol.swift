@@ -59,12 +59,13 @@ struct BMAPFrame: Equatable, CustomStringConvertible {
     }
 
     func encode() -> Data {
-        var data = Data(capacity: 4 + payload.count)
+        let body = payload.prefix(255)
+        var data = Data(capacity: 4 + body.count)
         data.append(block)
         data.append(function)
         data.append(flags)
-        data.append(UInt8(min(payload.count, 255)))
-        data.append(payload)
+        data.append(UInt8(body.count))
+        data.append(body)
         return data
     }
 
@@ -79,26 +80,35 @@ final class BMAPFrameParser {
     private var buffer = Data()
 
     func append(_ data: Data) -> [BMAPFrame] {
+        guard !data.isEmpty else { return [] }
         buffer.append(data)
         var frames: [BMAPFrame] = []
+        var offset = buffer.startIndex
+        let end = buffer.endIndex
 
-        while buffer.count >= 4 {
-            let block = buffer[buffer.startIndex]
-            let function = buffer[buffer.startIndex + 1]
-            let flags = buffer[buffer.startIndex + 2]
-            let length = Int(buffer[buffer.startIndex + 3])
+        while end - offset >= 4 {
+            let block = buffer[offset]
+            let function = buffer[offset + 1]
+            let flags = buffer[offset + 2]
+            let length = Int(buffer[offset + 3])
             let totalLength = 4 + length
 
-            guard buffer.count >= totalLength else {
+            guard end - offset >= totalLength else {
                 break
             }
 
-            let payloadStart = buffer.startIndex + 4
-            let payloadEnd = buffer.startIndex + totalLength
+            let payloadStart = offset + 4
+            let payloadEnd = offset + totalLength
             let payload = Data(buffer[payloadStart..<payloadEnd])
 
             frames.append(BMAPFrame(rawBlock: block, function: function, flags: flags, payload: payload))
-            buffer.removeFirst(totalLength)
+            offset = payloadEnd
+        }
+
+        if offset == end {
+            buffer.removeAll(keepingCapacity: true)
+        } else if offset > buffer.startIndex {
+            buffer.removeFirst(offset - buffer.startIndex)
         }
 
         return frames
@@ -136,9 +146,14 @@ enum ImmersiveAudioMode: UInt8, CaseIterable, Identifiable, Equatable {
 
     var icon: String {
         switch self {
-        case .off:    return "speaker.wave.2"
-        case .still:  return "person.spatialaudio.stereo.fill"
-        case .motion: return "person.spatialaudio.fill"
+        case .off:
+            return "speaker.wave.2"
+        case .still:
+            if #available(macOS 26.0, *) { return "person.spatialaudio.stereo.fill" }
+            return "person.wave.2"
+        case .motion:
+            if #available(macOS 26.0, *) { return "person.spatialaudio.fill" }
+            return "person.wave.2.fill"
         }
     }
 }
@@ -320,7 +335,7 @@ enum BMAPCommands {
     static let getEqualizer      = BMAPFrame(block: .settings, function: 0x07, op: .get)
 
     static func setEqualizerBand(band: UInt8, value: Int) -> BMAPFrame {
-        let clamped = Int8(max(-10, min(10, value)))
+        let clamped = Int8(max(Int(Int8.min), min(Int(Int8.max), value)))
         return BMAPFrame(block: .settings, function: 0x07, op: .setGet, payload: [UInt8(bitPattern: clamped), band])
     }
 
@@ -375,22 +390,77 @@ enum BMAPCommands {
 }
 
 enum BMAPDecoder {
+    /// Decode a UTF-8 wire string, stopping at NUL and stripping ANSI escape sequences,
+    /// control characters, and Unicode bidirectional overrides.
+    static func decodeString(_ payload: Data) -> String? {
+        let trimmed = payload.prefix(while: { $0 != 0 })
+        guard let raw = String(bytes: trimmed, encoding: .utf8) else { return nil }
+        return sanitize(raw)
+    }
+
+    static func sanitize(_ text: String) -> String {
+        var result = String.UnicodeScalarView()
+        result.reserveCapacity(text.unicodeScalars.count)
+        let scalars = text.unicodeScalars
+        var idx = scalars.startIndex
+
+        while idx < scalars.endIndex {
+            let v = scalars[idx].value
+            if v == 0x1B { // ESC: skip CSI (\e[...X) or OSC (\e]...\a or \e\\)
+                idx = scalars.index(after: idx)
+                guard idx < scalars.endIndex else { break }
+                let next = scalars[idx].value
+                if next == 0x5B { // '[' CSI
+                    idx = scalars.index(after: idx)
+                    while idx < scalars.endIndex {
+                        let c = scalars[idx].value
+                        idx = scalars.index(after: idx)
+                        if (0x40...0x7E).contains(c) { break }
+                    }
+                } else if next == 0x5D { // ']' OSC
+                    idx = scalars.index(after: idx)
+                    while idx < scalars.endIndex {
+                        let c = scalars[idx].value
+                        idx = scalars.index(after: idx)
+                        if c == 0x07 { break }
+                        if c == 0x1B, idx < scalars.endIndex, scalars[idx].value == 0x5C {
+                            idx = scalars.index(after: idx)
+                            break
+                        }
+                    }
+                } else {
+                    idx = scalars.index(after: idx)
+                }
+                continue
+            }
+
+            let isControl = v < 0x20 || v == 0x7F || (0x80...0x9F).contains(v)
+            let isBidi = v == 0x061C || v == 0x200E || v == 0x200F
+                || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
+            if !isControl && !isBidi {
+                result.append(scalars[idx])
+            }
+            idx = scalars.index(after: idx)
+        }
+
+        return String(result)
+    }
+
     static func parseAudioModeSlot(_ payload: Data) -> AudioModeSlot? {
         guard payload.count >= 46 else { return nil }
-        let bytes = [UInt8](payload)
-        let slotId = bytes[0]
-        let presetType = bytes[2]
-        let isCustom = bytes[3] != 0
-        let inCycle = bytes[5] != 0
+        let base = payload.startIndex
+        let slotId = payload[base]
+        let presetType = payload[base + 2]
+        let isCustom = payload[base + 3] != 0
+        let inCycle = payload[base + 5] != 0
 
-        let nameSlice = bytes[6..<41]
-        let nameBytes = nameSlice.prefix(while: { $0 != 0 })
-        let name = String(bytes: nameBytes, encoding: .utf8) ?? "Mode \(slotId)"
+        let nameData = Data(payload[(base + 6)..<(base + 41)])
+        let name = decodeString(nameData) ?? "Mode \(slotId)"
 
-        let awareFlag = bytes[41]
-        let transparencyLevel = bytes[42]
-        let windBlock = bytes[43] != 0
-        let immersion = ImmersiveAudioMode(rawValue: bytes[44]) ?? .off
+        let awareFlag = payload[base + 41]
+        let transparencyLevel = payload[base + 42]
+        let windBlock = payload[base + 43] != 0
+        let immersion = ImmersiveAudioMode(rawValue: payload[base + 44]) ?? .off
 
         return AudioModeSlot(
             slotId: slotId,
@@ -406,12 +476,12 @@ enum BMAPDecoder {
     }
 
     static func parseBattery(_ payload: Data) -> BatteryInfo {
-        let bytes = [UInt8](payload)
         var info = BatteryInfo()
-        var idx = 0
-        while idx + 3 < bytes.count {
-            let pct = Int(bytes[idx])
-            let component = bytes[idx + 3]
+        var idx = payload.startIndex
+        let end = payload.endIndex
+        while idx + 3 < end {
+            let pct = Int(payload[idx])
+            let component = payload[idx + 3]
             if pct <= 100 {
                 switch component {
                 case 0x01: info.left = pct
@@ -427,53 +497,57 @@ enum BMAPDecoder {
     }
 
     static func parseEqualizer(_ payload: Data) -> EqualizerState? {
-        let bytes = [UInt8](payload)
-        guard bytes.count >= 12 else { return nil }
+        guard payload.count >= 12 else { return nil }
         var state = EqualizerState()
-        var idx = 0
-        while idx + 3 < bytes.count {
-            let minVal = Int(Int8(bitPattern: bytes[idx]))
-            let maxVal = Int(Int8(bitPattern: bytes[idx + 1]))
-            let curVal = Int(Int8(bitPattern: bytes[idx + 2]))
-            let bandId = bytes[idx + 3]
+        var idx = payload.startIndex
+        let end = payload.endIndex
+        var sawBand = false
+        while idx + 3 < end {
+            let minVal = Int(Int8(bitPattern: payload[idx]))
+            let maxVal = Int(Int8(bitPattern: payload[idx + 1]))
+            guard minVal < maxVal else { return nil }
+            let curVal = max(minVal, min(maxVal, Int(Int8(bitPattern: payload[idx + 2]))))
+            let bandId = payload[idx + 3]
             state.minGain = minVal
             state.maxGain = maxVal
             switch bandId {
-            case 0x00: state.bass = curVal
-            case 0x01: state.mid = curVal
-            case 0x02: state.treble = curVal
+            case 0x00: state.bass = curVal; sawBand = true
+            case 0x01: state.mid = curVal; sawBand = true
+            case 0x02: state.treble = curVal; sawBand = true
             default: break
             }
             idx += 4
         }
-        return state
+        return sawBand ? state : nil
     }
 
     static func parsePairedMACs(_ payload: Data) -> [[UInt8]] {
-        let bytes = [UInt8](payload)
-        guard bytes.count >= 7 else { return [] }
+        guard payload.count >= 7 else { return [] }
         var macs: [[UInt8]] = []
-        var idx = 1 // byte 0 is header/status
-        while idx + 5 < bytes.count {
-            macs.append(Array(bytes[idx..<(idx + 6)]))
+        var idx = payload.startIndex + 1 // byte 0 is header/status
+        let end = payload.endIndex
+        while idx + 5 < end {
+            macs.append(Array(payload[idx..<(idx + 6)]))
             idx += 6
         }
         return macs
     }
 
     static func parsePairedDeviceInfo(_ payload: Data) -> PairedHostDevice? {
-        let bytes = [UInt8](payload)
-        guard bytes.count >= 10 else { return nil }
-        let mac = Array(bytes[0..<6])
-        let status = bytes[6]
-        let nameBytes = Array(bytes[9...]).prefix(while: { $0 != 0 })
-        let name = String(bytes: nameBytes, encoding: .utf8) ?? mac.map { String(format: "%02X", $0) }.joined(separator: ":")
+        guard payload.count >= 10 else { return nil }
+        let base = payload.startIndex
+        let mac = Array(payload[base..<(base + 6)])
+        let status = payload[base + 6]
+        let nameData = Data(payload[(base + 9)...])
+        let fallback = mac.map { String(format: "%02X", $0) }.joined(separator: ":")
+        let decoded = decodeString(nameData)
+        let name = (decoded?.isEmpty == false ? decoded : nil) ?? fallback
         return PairedHostDevice(macBytes: mac, name: name, connectionStatus: status)
     }
 
     static func parseActiveAudioSourceMAC(_ payload: Data) -> [UInt8]? {
-        let bytes = [UInt8](payload)
-        guard bytes.count >= 9 else { return nil }
-        return Array(bytes[3..<9])
+        guard payload.count >= 9 else { return nil }
+        let base = payload.startIndex
+        return Array(payload[(base + 3)..<(base + 9)])
     }
 }

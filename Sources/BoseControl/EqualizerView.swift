@@ -29,9 +29,12 @@ struct EqualizerView: View {
             EQCurvePreview(
                 bass: manager.equalizer.bass,
                 mid: manager.equalizer.mid,
-                treble: manager.equalizer.treble
+                treble: manager.equalizer.treble,
+                minGain: manager.equalizer.minGain,
+                maxGain: manager.equalizer.maxGain
             )
             .frame(height: 40)
+            .accessibilityHidden(true)
 
             // 3-Band Sliders
             VStack(spacing: 8) {
@@ -104,10 +107,13 @@ private struct EQCurvePreview: View {
     let bass: Int
     let mid: Int
     let treble: Int
+    let minGain: Int
+    let maxGain: Int
 
     private func yFor(_ db: Int, height: CGFloat) -> CGFloat {
         let midY = height / 2.0
-        let norm = CGFloat(db) / 10.0
+        let scale = CGFloat(max(abs(minGain), abs(maxGain), 1))
+        let norm = CGFloat(db) / scale
         return midY - norm * (height * 0.38)
     }
 

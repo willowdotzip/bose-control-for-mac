@@ -322,7 +322,13 @@ private struct VolumeControl: View {
                 Capsule().fill(scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.12))
                 Capsule()
                     .fill(.white)
-                    .frame(width: 30 + (width - 30) * fraction)
+                    .overlay {
+                        if scheme != .dark {
+                            Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                        }
+                    }
+                    .shadow(color: scheme == .dark ? .clear : Color.black.opacity(0.08), radius: 1, y: 0.5)
+                    .frame(width: max(30, 30 + max(0, width - 30) * fraction))
                 Image(systemName: level == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.black.opacity(0.62))
