@@ -1,0 +1,22 @@
+# Local build products
+/build/
+/.build/
+/DerivedData/
+*.app/
+*.dSYM/
+*.xcresult/
+*.xcuserstate
+xcuserdata/
+
+# Local settings, signing material and diagnostics
+.DS_Store
+.env
+*.env
+.env.*
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.pcap
+*.pcapng
+*.trace/
+*.log
