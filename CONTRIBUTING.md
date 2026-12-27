@@ -35,3 +35,15 @@ build/idle "$(pgrep -x BoseControl)" 300
 ```
 
 The sampler reads process counters at the start and end. It reports CPU as a percentage of one core, wakeups, final physical footprint and average process power where macOS provides the counter. For comparable results, keep playback, Bluetooth connection, window visibility and power mode constant. These counters cannot predict total Mac or earbud battery life.
+
+## Releases
+
+Pushing a version tag (for example `v1.0.0` or `v1.0.0-beta.1`) triggers the [Release workflow](.github/workflows/release.yml) on GitHub's `macos-26` runner. It runs `./test.sh`, builds universal (`arm64` + `x86_64`) ad-hoc-signed binaries, packages `BoseControl-<version>.dmg`, `bosectl-<version>-macos.tar.gz`, and `SHA256SUMS.txt`, attests build provenance, and publishes the GitHub Release.
+
+Always publish release artifacts from CI rather than from a local Mac so local filesystem paths and Finder metadata stay out of distributed binaries. To dry-run packaging locally:
+
+```sh
+./scripts/package-release.sh 1.0.0
+```
+
+For local development builds, you can pass `CODESIGN_IDENTITY="<your signing identity>"` to `./build.sh` so macOS preserves Bluetooth permission across rebuilds.

@@ -23,7 +23,22 @@ Tested with **QuietComfort Ultra Earbuds (2nd Gen)** on Apple silicon. Other Bos
 
 ## Get started
 
-Install Xcode 26 or later, or the corresponding Command Line Tools. Pair the earbuds in **System Settings → Bluetooth**, then run the following commands in Terminal.
+### Download
+
+Download the latest universal (Apple silicon and Intel) `BoseControl-<version>.dmg` from [GitHub Releases](https://github.com/willowdotzip/bose-control-for-mac/releases/latest), open it, and drag **Bose Control** into **Applications**. Pair the earbuds in **System Settings → Bluetooth**, then open the app.
+
+> **First launch:** Release builds are built and ad-hoc signed on GitHub Actions rather than notarized with an Apple Developer ID. On first launch, click **Done** on the macOS warning, then go to **System Settings → Privacy & Security** and click **Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/BoseControl.app` in Terminal).
+
+Each release includes `SHA256SUMS.txt` and GitHub build provenance attestations so you can verify the download came directly from this repository's workflow:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+gh attestation verify BoseControl-<version>.dmg --repo willowdotzip/bose-control-for-mac
+```
+
+### Build from source
+
+Install Xcode 26 or later, or the corresponding Command Line Tools. Pair the earbuds in **System Settings → Bluetooth**, then run the following commands in Terminal. Locally built apps are not quarantined, so they launch without a Gatekeeper prompt.
 
 ```sh
 git clone https://github.com/willowdotzip/bose-control-for-mac.git
@@ -42,7 +57,7 @@ Allow Bluetooth access when prompted. Look for the pair of earbuds in the menu b
 | Right-click or Control-click | Check battery levels, switch modes, refresh or reconnect. |
 | Choose Off, Still or Motion | Change Immersive Audio while keeping your current noise control settings. A combination outside a saved preset appears as **Custom**. |
 | Open **More Settings** | Adjust bass, mid and treble, switch multipoint connections or view device information. |
-| Open the **•••** menu | Toggle voice announcements, refresh, open a separate window or quit. |
+| Open the **•••** menu | Toggle voice announcements or launch at login (off by default), refresh, open a separate window or quit. |
 
 ## CPU and battery impact
 
@@ -59,7 +74,7 @@ Run `./test.sh --idle` to repeat the simulated checks or [measure the running ap
 
 ## Command line
 
-Quit the menu bar app first. Some earbuds allow only one controller on the Bluetooth channel at a time.
+Quit the menu bar app first. Some earbuds allow only one controller on the Bluetooth channel at a time. You can build `bosectl` from source (`./build.sh`) or download `bosectl-<version>-macos.tar.gz` from [GitHub Releases](https://github.com/willowdotzip/bose-control-for-mac/releases/latest).
 
 ```sh
 ./build/bosectl status
