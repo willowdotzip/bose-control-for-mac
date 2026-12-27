@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ServiceManagement
 import SwiftUI
 
 @main
@@ -12,6 +13,13 @@ struct Evals {
             exit(1)
         }
         checks += 1
+    }
+
+    static func waitUntil(timeout: TimeInterval = 2.0, _ condition: () -> Bool) {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
     }
 
     static func main() {
@@ -27,6 +35,7 @@ struct Evals {
         checkTelemetry()
         checkSession()
         checkHostsAndPower()
+        checkLaunchAtLogin()
         if CommandLine.arguments.contains("--idle") { checkIdle() }
         if CommandLine.arguments.contains("--live") { checkLiveDevice() }
         print("PASS: \(checks) checks")
@@ -248,15 +257,17 @@ struct Evals {
         slot(2)
         settings(2)
         check(manager.activeModeSlot == 2 && manager.immersiveAudio == .motion, "Immersion updates without reopening")
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
         writes.removeAll()
         manager.setImmersiveAudio(.still)
+        waitUntil { writes == [BMAPCommands.getLiveAudioSettings] }
         check(writes == [BMAPCommands.getLiveAudioSettings], "Read live audio settings before editing")
         settings(2)
         settings(2)
         slot(255)
         settings(1)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+        waitUntil { writes.contains { $0.op == .setGet } }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
         let edits = writes.filter { $0.op == .setGet }
         check(edits.count == 1 && edits.first?.encode() == Data([31,10,2,5,7,1,1,1,1]),
               "Write only spatial byte, preserving noise control, wind and ANC")
@@ -285,10 +296,12 @@ struct Evals {
         queue.enqueue(BMAPCommands.setVolume(9))
         queue.enqueue(BMAPCommands.getAudioModeSlot(1))
         queue.enqueue(BMAPCommands.getAudioModeSlot(2))
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+        waitUntil { writes.count == 5 }
         check(writes == [BMAPCommands.subscribeNotifications, BMAPCommands.setVolume(9), BMAPCommands.getBattery,
                          BMAPCommands.getAudioModeSlot(1), BMAPCommands.getAudioModeSlot(2)],
               "Prioritise edits and deduplicate only identical reads")
+        // Reset pacing window so getVolume writes immediately while setVolume(11) is queued and cancelled.
+        queue.reset()
         queue.enqueue(BMAPCommands.getVolume)
         queue.enqueue(BMAPCommands.setVolume(11))
         queue.reset()
@@ -305,7 +318,8 @@ struct Evals {
             manager.setVolume(level)
             manager.setEqualizerBand(band: 1, value: -level)
         }
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
+        waitUntil { writes.count == 2 }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         check(writes.count == 2 && writes.contains(BMAPCommands.setVolume(31)) &&
               writes.contains(BMAPCommands.setEqualizerBand(band: 1, value: -10)),
               "Slider bursts send only the two final clamped values")
@@ -319,13 +333,15 @@ struct Evals {
 
         let mode = BMAPFrame(block: .audioModes, function: 3, op: .status, payload: [1])
         for _ in 0..<1_000 { manager.handleFrame(mode) }
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        waitUntil { !writes.isEmpty }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         check(writes == [BMAPCommands.getLiveAudioSettings], "One hidden mode sync for 1,000 identical pushes")
         writes.removeAll()
         manager.setVisible(.window, true)
         manager.setVisible(.popover, true)
         manager.setVisible(.window, false)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.8))
+        waitUntil(timeout: 3.0) { writes.contains(BMAPCommands.getAudioSource) }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         check(writes.filter { $0 == BMAPCommands.getPairedDevices }.count == 1, "Load panel details once")
         check(writes.filter { $0 == BMAPCommands.getAudioSource }.count == 1, "No duplicate source refresh")
         writes.removeAll()
@@ -335,7 +351,8 @@ struct Evals {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         check(writes.isEmpty, "Reopening fresh controls sends no traffic")
         for _ in 0..<100 { manager.refreshAll() }
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2))
+        waitUntil(timeout: 5.0) { writes.count == 21 }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         check(writes.count == 21 && writes.first == BMAPCommands.subscribeNotifications,
               "100 refresh clicks produce one complete refresh")
         manager.disconnect()
@@ -372,10 +389,12 @@ struct Evals {
         check(writes.isEmpty, "Refuse to disconnect local Mac host")
 
         // Suppress stale volume echo while slider drag is debouncing.
+        writes.removeAll()
         manager.setVolume(20)
         manager.handleFrame(BMAPFrame(block: .audioManagement, function: 5, op: .status, payload: [31, 10]))
         check(manager.volume == 20, "Ignore stale volume echo mid-drag")
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+        waitUntil { writes.contains(BMAPCommands.setVolume(20)) }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
         manager.handleFrame(BMAPFrame(block: .audioManagement, function: 5, op: .status, payload: [31, 10]))
         check(manager.volume == 10, "Accept external volume change after suppression window")
 
@@ -385,14 +404,131 @@ struct Evals {
             NotificationCenter.default.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
             DispatchQueue.main.async { posted = true }
         }
-        let deadline = Date(timeIntervalSinceNow: 2)
-        while !posted && Date() < deadline {
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-        }
+        waitUntil { posted }
         check(posted, "Background power-state notification delivered cleanly")
         manager.handlePowerChange(NSWorkspace.willSleepNotification)
         check(!manager.connectionState.isConnected, "Sleep disconnects cleanly")
         manager.disconnect()
+    }
+
+    final class MockLoginItemService: LoginItemService {
+        var status: SMAppService.Status
+        var registerCalls = 0
+        var unregisterCalls = 0
+        var openSettingsCalls = 0
+        var registerHandler: ((MockLoginItemService) throws -> Void)?
+        var unregisterHandler: ((MockLoginItemService) throws -> Void)?
+
+        init(status: SMAppService.Status = .notRegistered) {
+            self.status = status
+        }
+
+        func register() throws {
+            registerCalls += 1
+            if let registerHandler {
+                try registerHandler(self)
+            } else {
+                status = .enabled
+            }
+        }
+
+        func unregister() throws {
+            unregisterCalls += 1
+            if let unregisterHandler {
+                try unregisterHandler(self)
+            } else {
+                status = .notRegistered
+            }
+        }
+
+        func openSystemSettingsLoginItems() {
+            openSettingsCalls += 1
+        }
+    }
+
+    static func checkLaunchAtLogin() {
+        enum MockError: Error { case failed }
+
+        // Default state is disabled and never auto-registers on launch.
+        let service = MockLoginItemService(status: .notRegistered)
+        let manager = BoseBluetoothManager(automaticallyConnect: false, loginItemService: service)
+        check(!manager.launchAtLogin && service.registerCalls == 0, "Launch at Login defaults to disabled without registering")
+
+        // Enabling registers once and skips duplicate registration.
+        manager.setLaunchAtLogin(true)
+        check(manager.launchAtLogin && service.registerCalls == 1 && manager.lastError == nil, "Enable Launch at Login registers once")
+        manager.setLaunchAtLogin(true)
+        check(service.registerCalls == 1, "Skip duplicate Launch at Login registration")
+
+        // Disabling unregisters once and skips duplicate unregistration.
+        manager.setLaunchAtLogin(false)
+        check(!manager.launchAtLogin && service.unregisterCalls == 1 && manager.lastError == nil, "Disable Launch at Login unregisters once")
+        manager.setLaunchAtLogin(false)
+        check(service.unregisterCalls == 1, "Skip duplicate Launch at Login unregistration")
+
+        // Requires approval after register() succeeding.
+        let approvalSuccess = MockLoginItemService(status: .notRegistered)
+        approvalSuccess.registerHandler = { $0.status = .requiresApproval }
+        let approvalManagerA = BoseBluetoothManager(automaticallyConnect: false, loginItemService: approvalSuccess)
+        approvalManagerA.setLaunchAtLogin(true)
+        check(!approvalManagerA.launchAtLogin && approvalSuccess.openSettingsCalls == 1 && approvalManagerA.lastError != nil,
+              "Prompt for approval when register leaves status requiresApproval")
+
+        // Requires approval when register() throws.
+        let approvalThrow = MockLoginItemService(status: .notRegistered)
+        approvalThrow.registerHandler = {
+            $0.status = .requiresApproval
+            throw MockError.failed
+        }
+        let approvalManagerB = BoseBluetoothManager(automaticallyConnect: false, loginItemService: approvalThrow)
+        approvalManagerB.setLaunchAtLogin(true)
+        check(!approvalManagerB.launchAtLogin && approvalThrow.openSettingsCalls == 1 && approvalManagerB.lastError != nil,
+              "Prompt for approval when register throws with requiresApproval status")
+
+        // Generic register/unregister errors keep real status and report error.
+        let failing = MockLoginItemService(status: .notRegistered)
+        failing.registerHandler = { _ in throw MockError.failed }
+        let failingManager = BoseBluetoothManager(automaticallyConnect: false, loginItemService: failing)
+        failingManager.setLaunchAtLogin(true)
+        check(!failingManager.launchAtLogin && failing.openSettingsCalls == 0 && failingManager.lastError != nil,
+              "Generic register error keeps Launch at Login off and sets error")
+        failing.status = .enabled
+        failingManager.refreshLaunchAtLogin()
+        failing.unregisterHandler = { _ in throw MockError.failed }
+        failingManager.setLaunchAtLogin(false)
+        check(failingManager.launchAtLogin && failingManager.lastError != nil,
+              "Generic unregister error keeps Launch at Login on and sets error")
+
+        // Zero redundant UI publications on refreshLaunchAtLogin().
+        var publications = 0
+        let obs = manager.objectWillChange.sink { publications += 1 }
+        manager.refreshLaunchAtLogin()
+        check(publications == 0, "Unchanged Launch at Login refresh causes no UI invalidations")
+        service.status = .enabled
+        manager.refreshLaunchAtLogin()
+        check(publications == 1 && manager.launchAtLogin, "Changed Launch at Login status publishes once")
+        obs.cancel()
+
+        // Status menu shows Launch at Login off by default and toggles when disconnected and connected.
+        let menuService = MockLoginItemService(status: .notRegistered)
+        let menuManager = BoseBluetoothManager(automaticallyConnect: false, loginItemService: menuService)
+        let statusMenu = StatusMenu(manager: menuManager) {}
+        let offlineMenu = statusMenu.makeMenu()
+        let offlineIdx = offlineMenu.indexOfItem(withTitle: "Launch at Login")
+        check(offlineIdx >= 0 && offlineMenu.item(at: offlineIdx)?.state == .off,
+              "Disconnected status menu lists Launch at Login disabled by default")
+        offlineMenu.performActionForItem(at: offlineIdx)
+        check(menuManager.launchAtLogin && menuService.registerCalls == 1,
+              "Status menu enables Launch at Login while disconnected")
+        menuManager.connectionState = .connected
+        let onlineMenu = statusMenu.makeMenu()
+        let onlineIdx = onlineMenu.indexOfItem(withTitle: "Launch at Login")
+        check(onlineIdx >= 0 && onlineMenu.item(at: onlineIdx)?.state == .on,
+              "Connected status menu reflects enabled Launch at Login")
+        onlineMenu.performActionForItem(at: onlineIdx)
+        check(!menuManager.launchAtLogin && menuService.unregisterCalls == 1,
+              "Status menu disables Launch at Login while connected")
+        menuManager.disconnect()
     }
 
     static func checkIdle() {

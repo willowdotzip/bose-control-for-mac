@@ -58,6 +58,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     @Published var announceModeSwitch: Bool {
         didSet { UserDefaults.standard.set(announceModeSwitch, forKey: "announceModeSwitch") }
     }
+    @Published private(set) var launchAtLogin: Bool
 
     // MARK: - Computed Helpers
     private var cachedVisibleModes: [AudioModeSlot] = []
@@ -71,6 +72,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     }
 
     // MARK: - Internal Bluetooth & Protocol State
+    private let loginItemService: any LoginItemService
     private var rfcommChannel: IOBluetoothRFCOMMChannel?
     private var currentBTDevice: IOBluetoothDevice?
     private let parser = BMAPFrameParser()
@@ -99,8 +101,14 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
     private var spatialRequest: SpatialRequest?
     private var audioTimeout: DispatchWorkItem?
 
-    init(automaticallyConnect: Bool = true, commandSink: ((BMAPFrame) -> Void)? = nil) {
+    init(
+        automaticallyConnect: Bool = true,
+        commandSink: ((BMAPFrame) -> Void)? = nil,
+        loginItemService: any LoginItemService = MainAppLoginItemService()
+    ) {
         self.announceModeSwitch = UserDefaults.standard.bool(forKey: "announceModeSwitch")
+        self.loginItemService = loginItemService
+        self.launchAtLogin = (loginItemService.status == .enabled)
         super.init()
         if let commandSink { commands = CommandQueue(write: commandSink) }
         guard automaticallyConnect else { return }
@@ -371,8 +379,7 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         hostRefreshWorkItem = nil
         audioTimeout?.cancel()
         audioTimeout = nil
-        errorDismissWorkItem?.cancel()
-        errorDismissWorkItem = nil
+        clearError()
         awaitingSlot = nil
         spatialRequest = nil
         confirmedSlot = 0
@@ -415,6 +422,60 @@ final class BoseBluetoothManager: NSObject, ObservableObject {
         errorDismissWorkItem?.cancel()
         errorDismissWorkItem = nil
         if lastError != nil { lastError = nil }
+    }
+
+    func refreshLaunchAtLogin() {
+        let enabled = loginItemService.status == .enabled
+        if launchAtLogin != enabled { launchAtLogin = enabled }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        if enabled {
+            if loginItemService.status == .enabled {
+                if !launchAtLogin { launchAtLogin = true }
+                return
+            }
+            do {
+                try loginItemService.register()
+            } catch {
+                let status = loginItemService.status
+                let isEnabled = status == .enabled
+                if launchAtLogin != isEnabled { launchAtLogin = isEnabled }
+                if status == .requiresApproval {
+                    loginItemService.openSystemSettingsLoginItems()
+                    setTransientError("Approve Launch at Login in System Settings")
+                } else {
+                    setTransientError("Could not enable Launch at Login")
+                }
+                return
+            }
+            let updated = loginItemService.status
+            let isEnabled = updated == .enabled
+            if launchAtLogin != isEnabled { launchAtLogin = isEnabled }
+            if updated == .requiresApproval {
+                loginItemService.openSystemSettingsLoginItems()
+                setTransientError("Approve Launch at Login in System Settings")
+            } else if isEnabled {
+                clearError()
+            }
+        } else {
+            let status = loginItemService.status
+            if status == .notRegistered || status == .notFound {
+                if launchAtLogin { launchAtLogin = false }
+                return
+            }
+            do {
+                try loginItemService.unregister()
+            } catch {
+                let isEnabled = loginItemService.status == .enabled
+                if launchAtLogin != isEnabled { launchAtLogin = isEnabled }
+                setTransientError("Could not disable Launch at Login")
+                return
+            }
+            let isEnabled = loginItemService.status == .enabled
+            if launchAtLogin != isEnabled { launchAtLogin = isEnabled }
+            if !isEnabled { clearError() }
+        }
     }
 
     // MARK: - User Actions

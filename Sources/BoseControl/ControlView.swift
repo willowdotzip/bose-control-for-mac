@@ -63,7 +63,7 @@ struct ControlCenterView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(manager.deviceInfo.productName)
-                if let error = manager.lastError, manager.connectionState.isConnected {
+                if let error = manager.lastError {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -82,6 +82,10 @@ struct ControlCenterView: View {
             Menu {
                 Button("Refresh", action: manager.refreshAll)
                 Toggle("Announce Mode Changes", isOn: $manager.announceModeSwitch)
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { manager.launchAtLogin },
+                    set: { manager.setLaunchAtLogin($0) }
+                ))
                 if !isStandaloneWindow { Button("Open in Window", action: openWindow) }
                 Divider()
                 Button("Quit Bose Control") { NSApp.terminate(nil) }

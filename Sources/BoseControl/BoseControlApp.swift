@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openWindow() {
+        manager.refreshLaunchAtLogin()
         if window == nil {
             let content = ControlCenterView(manager: manager, isStandaloneWindow: true).fixedSize()
             let controller = NSHostingController(rootView: content)

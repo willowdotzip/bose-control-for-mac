@@ -80,6 +80,7 @@ final class StatusMenu: NSObject {
 
     func showPopover() {
         guard let button = statusItem?.button, !popover.isShown else { return }
+        manager.refreshLaunchAtLogin()
         let view = ControlCenterView(manager: manager) { [weak self] in self?.showWindow() }
         let controller = NSHostingController(rootView: view)
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
@@ -90,6 +91,7 @@ final class StatusMenu: NSObject {
     }
 
     func makeMenu() -> NSMenu {
+        manager.refreshLaunchAtLogin()
         let menu = NSMenu()
         menu.autoenablesItems = false
         @discardableResult
@@ -138,6 +140,8 @@ final class StatusMenu: NSObject {
             }
         }
         add("Open Bose Control", #selector(showWindow))
+        let loginItem = add("Launch at Login", #selector(toggleLaunchAtLogin))
+        loginItem.state = manager.launchAtLogin ? .on : .off
         menu.addItem(.separator())
         add("Quit Bose Control", #selector(quit)).keyEquivalent = "q"
         return menu
@@ -154,6 +158,7 @@ final class StatusMenu: NSObject {
     }
 
     @objc private func refresh() { manager.refreshAll() }
+    @objc private func toggleLaunchAtLogin() { manager.setLaunchAtLogin(!manager.launchAtLogin) }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func showWindow() {
         popover.performClose(nil)
